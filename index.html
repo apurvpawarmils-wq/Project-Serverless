@@ -197,6 +197,7 @@ details.addPart>summary{cursor:pointer;font-size:.8rem;color:var(--accent);font-
         <div class="def">Reads these columns: Name, ID No., Category, Department, IUs / GUs, Contractor, Batch, Pre-Test, Post-Test (scores out of 10; a value above 10 is read as a percentage). A title/banner row above the headings is skipped. The people appear in the list above and the scores fill the pre-test / post-test boxes when you select them. Someone already in the list (same ID No.) gets updated, not added twice.</div>
         <div class="grid"><div><label>Training for this upload</label><select id="up_training" onchange="upTrainingChanged()"></select></div></div>
         <input type="file" id="upFile" accept=".xlsx,.xls,.csv" style="margin-top:8px;" onchange="readUploadFile()">
+        <div id="upMap"></div>
         <div id="upFilters"></div>
         <button class="btn" type="button" id="uploadBtn" onclick="uploadParticipants()">Upload &amp; Fetch</button>
         <button class="btn sec" type="button" onclick="downloadTemplate()">Download Excel template</button>
@@ -229,6 +230,16 @@ details.addPart>summary{cursor:pointer;font-size:.8rem;color:var(--accent);font-
         </div>
         <div class="def" id="bdInfo" style="margin-top:6px;"></div>
         <button class="btn danger" type="button" id="bdBtn" onclick="bulkDeleteParticipants()" style="padding:8px 14px;font-size:.82rem;margin-top:6px;">Remove these participants</button>
+      </details>
+      <details class="addPart" id="mergeTr">
+        <summary>Fix training names (merge duplicates)</summary>
+        <div class="def">If the same training was saved under different spellings or short forms, merge them into one. Participants and assessments are moved to the training you choose. A person who is already in that training is not duplicated (the extra copy is removed if it has no assessment). Needs admin login.</div>
+        <div class="grid">
+          <div><label>Name to fix</label><select id="mg_from" onchange="mergeInfo()"></select></div>
+          <div><label>Merge into this training</label><select id="mg_to" onchange="mergeInfo()"></select></div>
+        </div>
+        <div class="def" id="mgInfo" style="margin-top:6px;"></div>
+        <button class="btn" type="button" id="mgBtn" onclick="mergeTraining()" style="padding:8px 14px;font-size:.82rem;margin-top:6px;">Merge</button>
       </details>
     </fieldset>
     <fieldset>
@@ -378,6 +389,7 @@ function renderScopeBar(){
   if(note) note.textContent = isAdmin? (curTraining===''? 'Showing every training together.' : 'Showing only this training.') : (opts.length? '' : 'No training has been opened for assessment yet.');
   const ab=document.getElementById('adminBtn'); if(ab) ab.textContent = isAdmin? 'Admin: log out' : 'Admin login';
   const bd=document.getElementById('bulkDel'); if(bd) bd.style.display = isAdmin? '' : 'none';
+  const md=document.getElementById('mergeTr'); if(md) md.style.display = isAdmin? '' : 'none';
   const tab=(document.querySelector('.tab.active')||{}).dataset, w=document.getElementById('scopeWrap');
   if(w) w.style.display = (tab&&tab.t==='details')? 'none' : 'flex';
 }
@@ -388,6 +400,7 @@ function setScope(v){
   if(t) ['np_training','up_training'].forEach(id=>{ const el=document.getElementById(id); if(el) el.value=t.id; });
   loadParticipant(); renderScopeBar(); renderCurrent();
 }
+function regMatch(title){ const k=tkey(title); return k? (trainings.find(t=>tkey(t.title)===k)||null) : null; }
 function adminBtnClick(){ if(isAdmin) adminLogout(); else adminLogin(); }
 function setStatus(msg, state){
   const el=document.getElementById('syncStatus'); if(el) el.textContent=msg;
@@ -672,7 +685,7 @@ function downloadTemplate(){
 }
 // ---- Step 1: read the file and offer filters; Step 2 (button): upload only the rows that match ----
 const UP_FILTERS=[['sheet','Sheet'],['tr','Training'],['batch','Batch'],['ius','Unit (IUs / GUs)'],['department','Department'],['category','Category'],['contractor','Contractor']];
-let upState={recs:[],noName:0,heads:'',hasTrainingCol:false,cols:{}}, upSel={};
+let upState={recs:[],noName:0,heads:'',hasTrainingCol:false,cols:{}}, upSel={}, upMap={}, upMapNames=[];
 function tkey(x){   // "Welder’s Upskilling Training" == "Welder Upskilling Training Program"
   return String(x==null?'':x).toLowerCase().replace(/[^a-z0-9]+/g,' ').split(' ')
     .filter(w=>w.length>1&&['training','program','programme','course'].indexOf(w)<0)
@@ -684,7 +697,8 @@ function pickTraining(row){
   return '';
 }
 function upSelectedTraining(){ return trainings.find(x=>String(x.id)===document.getElementById('up_training').value); }
-function upTitle(r){ if(r._rt){ const t=trainings.find(x=>tkey(x.title)===tkey(r._rt)); return t? t.title : r._rt; } const t=upSelectedTraining(); return t? t.title : ''; }
+function upMapTraining(raw){ const k=String(raw||'').trim().toLowerCase(); if(Object.prototype.hasOwnProperty.call(upMap,k)) return trainings.find(x=>String(x.id)===String(upMap[k]))||null; return regMatch(raw); }
+function upTitle(r){ if(r._rt){ const t=upMapTraining(r._rt); return t? t.title : r._rt; } const t=upSelectedTraining(); return t? t.title : ''; }
 function upVal(r,k){ return k==='sheet'? r._sheet : k==='tr'? upTitle(r) : String(r[k]||'').trim(); }
 function upMatch(r){
   for(const f of UP_FILTERS){ const k=f[0], sel=upSel[k]; if(sel&&sel!=='__all__'&&(upVal(r,k)||'__blank__')!==sel) return false; }
@@ -700,9 +714,29 @@ function upSetFilter(k,v){ upSel[k]=v; upMatchInfo(); }
 function upDefaultTraining(){
   // if the file lists several trainings, start with the one chosen in "Training for this upload"
   const t=upSelectedTraining(); if(!t) return;
-  const hit=upState.recs.find(r=>r._rt&&tkey(r._rt)===tkey(t.title));
+  const hit=upState.recs.find(r=>r._rt&&((upMapTraining(r._rt)||{}).id===t.id));
   if(hit) upSel.tr=upTitle(hit);
 }
+// names in the file that match no training in Training Details: choose where those rows go (a close match is pre-selected)
+function wordSet(x){ return new Set(String(x||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').split(' ').filter(w=>w.length>1&&['training','program','programme','course'].indexOf(w)<0).map(w=>w.length>3&&w.charAt(w.length-1)==='s'?w.slice(0,-1):w)); }
+function suggestTraining(name){
+  const A=wordSet(name); let best=null, bs=0;
+  trainings.forEach(t=>{ const B=wordSet(t.title); const i=[...A].filter(w=>B.has(w)).length, u=new Set([...A,...B]).size; const sc=u? i/u : 0; if(sc>bs){ bs=sc; best=t; } });
+  return bs>=0.5? best : null;
+}
+function buildUpMap(){
+  const box=document.getElementById('upMap'); if(!box) return;
+  upMapNames=[...new Set(upState.recs.map(r=>r._rt).filter(Boolean))].filter(n=>!regMatch(n));
+  upMapNames.forEach(n=>{ const k=n.toLowerCase(); if(!Object.prototype.hasOwnProperty.call(upMap,k)){ const sg=suggestTraining(n); if(sg) upMap[k]=sg.id; } });
+  if(!upMapNames.length){ box.innerHTML=''; return; }
+  const cnt=n=>upState.recs.filter(r=>r._rt===n).length;
+  box.innerHTML='<div class="def" style="margin-top:10px;font-weight:600;color:var(--bad);">These training names in the file are not in Training Details — choose where each should go</div>'
+    +upMapNames.map((n,i)=>{ const k=n.toLowerCase(), cur=Object.prototype.hasOwnProperty.call(upMap,k)? String(upMap[k]) : '';
+      return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px;"><span class="def" style="margin:0;">“'+esc(n)+'” ('+cnt(n)+' rows) →</span><select style="width:auto;min-width:200px;max-width:420px;" onchange="upSetMap('+i+',this.value)"><option value="">Add as a NEW separate training</option>'
+        +trainings.map(t=>'<option value="'+esc(t.id)+'"'+(String(t.id)===cur?' selected':'')+'>'+esc(t.title)+'</option>').join('')+'</select></div>'; }).join('');
+}
+function upSetMap(i,v){ upMap[upMapNames[i].toLowerCase()]=v; if(v==='') delete upMap[upMapNames[i].toLowerCase()]; upDefaultTraining(); buildUpFilters(); }
+
 function upTrainingChanged(){ if(!upState.recs.length) return; upDefaultTraining(); buildUpFilters(); }
 function buildUpFilters(){
   const box=document.getElementById('upFilters'); const recs=upState.recs;
@@ -712,6 +746,7 @@ function buildUpFilters(){
     const k=f[0], label=f[1], cnt=new Map();
     recs.forEach(r=>{ const v=upVal(r,k)||'__blank__'; cnt.set(v,(cnt.get(v)||0)+1); });
     if(cnt.size<2){ delete upSel[k]; return; }          // nothing to choose between
+    if(upSel[k]&&upSel[k]!=='__all__'&&!cnt.has(upSel[k])) delete upSel[k];
     const cur=upSel[k]||'__all__';
     html+='<div><label>'+label+'</label><select onchange="upSetFilter(\''+k+'\',this.value)"><option value="__all__">All ('+recs.length+')</option>'
       +[...cnt].sort((x,y)=>x[0].localeCompare(y[0])).map(([v,n])=>'<option value="'+esc(v)+'"'+(v===cur?' selected':'')+'>'+(v==='__blank__'?'(blank)':esc(v))+' ('+n+')</option>').join('')+'</select></div>';
@@ -742,7 +777,7 @@ function scoreOf(row,which){
 
 async function readUploadFile(){
   const msg=document.getElementById('upMsg'), f=document.getElementById('upFile').files[0];
-  upState={recs:[],noName:0,heads:'',hasTrainingCol:false,cols:{}}; upSel={}; buildUpFilters();
+  upState={recs:[],noName:0,heads:'',hasTrainingCol:false,cols:{}}; upSel={}; upMap={}; buildUpMap(); buildUpFilters();
   msg.textContent='';
   if(!f) return;
   if(typeof XLSX==='undefined'){ msg.textContent='The Excel reader did not load. Check your internet connection and reload the page.'; return; }
@@ -779,7 +814,7 @@ async function readUploadFile(){
       });
     });
     if(!upState.recs.length){ msg.textContent='No participants found. A “Name” column is needed.'+(upState.heads? ' Columns found: '+upState.heads : ''); return; }
-    upDefaultTraining(); buildUpFilters();
+    buildUpMap(); upDefaultTraining(); buildUpFilters();
     const c=upState.cols, ex=upState.recs.find(r=>r.preScore!==''&&r.postScore!=='');
     const scoreNote=' Pre-test column: '+(c.pre? '“'+c.pre+'” ('+(c.preN||0)+' scores)' : 'NOT FOUND')+' · Post-test column: '+(c.post? '“'+c.post+'” ('+(c.postN||0)+' scores)' : 'NOT FOUND')
       +(ex? ' · e.g. first row with both: Pre '+ex.preScore+' → Post '+ex.postScore+' (out of 10).' : '.')
@@ -806,7 +841,7 @@ async function uploadParticipants(){
   try{
     const noName=upState.noName;
     const recs=picked.map(r=>{
-      const cat=r._rt? trainings.find(t=>tkey(t.title)===tkey(r._rt)) : selT;
+      const cat=r._rt? upMapTraining(r._rt) : selT;
       const base=trainingFields(cat); if(r._rt&&!cat) base.title=r._rt;
       const o=Object.assign({},r); delete o._rt; delete o._sheet;
       ['gender','competency','fromDate','toDate','location','trainer'].forEach(k=>{ if(o[k]===''||o[k]==null) delete o[k]; });   // blank cell = keep the training's own value
@@ -847,7 +882,7 @@ async function uploadParticipants(){
     }, 3);
     fillAssessSel(); fillProfileSel(); renderDash(); saveCache();
     msg.textContent='Done — '+added+' added, '+updated+' updated'+(skipped||dupInFile? ', '+(skipped+dupInFile)+' skipped as duplicates':'')+(noName? ', '+noName+' row(s) without a name ignored':'')+(failed? ', '+failed+' FAILED (upload the file again — people already saved are updated, not duplicated)':'')+'. Select a participant above to see the scores.';
-    document.getElementById('upFile').value=''; upState={recs:[],noName:0,heads:'',hasTrainingCol:false}; upSel={}; buildUpFilters();
+    document.getElementById('upFile').value=''; upState={recs:[],noName:0,heads:'',hasTrainingCol:false,cols:{}}; upSel={}; upMap={}; buildUpMap(); buildUpFilters();
   } catch(e){ console.error(e); msg.textContent='Could not read this file. Please use an .xlsx file (the template button gives the right layout).'; }
   finally{ syncPaused--; btn.disabled=false; btn.textContent=oldText; btn.classList.remove('progress'); btn.style.removeProperty('--p'); setTimeout(()=>refreshAll(true),500); }
 }
@@ -872,10 +907,11 @@ async function deleteSelectedParticipant(){
   participants=participants.filter(x=>String(x.id)!==String(id));
   document.getElementById('assessPart').value=''; loadParticipant(); fillAssessSel(); fillProfileSel(); renderDash(); saveCache();
 }
+function bdKey(k,p){ const raw=String(p[k]||'').trim(); if(!raw) return '__blank__'; return k==='title'? tkey(raw) : raw; }
 function bdMatch(p){
   return [['title','bd_training'],['batch','bd_batch'],['ius','bd_ius'],['department','bd_dept']].every(([k,id])=>{
     const el=document.getElementById(id); const v=el? el.value : '__all__';
-    return !v||v==='__all__'||(String(p[k]||'').trim()||'__blank__')===v;
+    return !v||v==='__all__'||bdKey(k,p)===v;
   });
 }
 function bdCandidates(){ const done=new Set(assessments.map(a=>String(a.participantId))); return participants.filter(p=>!done.has(String(p.id))&&bdMatch(p)); }
@@ -885,8 +921,11 @@ function bulkDelFill(){
   const pool=participants.filter(p=>!done.has(String(p.id)));
   [['bd_training','title'],['bd_batch','batch'],['bd_ius','ius'],['bd_dept','department']].forEach(([id,k])=>{
     const sel=document.getElementById(id), cur=sel.value||'__all__', cnt=new Map();
-    pool.forEach(p=>{ const v=String(p[k]||'').trim()||'__blank__'; cnt.set(v,(cnt.get(v)||0)+1); });
-    sel.innerHTML='<option value="__all__">All ('+pool.length+')</option>'+[...cnt].sort((x,y)=>x[0].localeCompare(y[0])).map(([v,n])=>'<option value="'+esc(v)+'">'+(v==='__blank__'?'(blank)':esc(v))+' ('+n+')</option>').join('');
+    pool.forEach(p=>{
+      const v=bdKey(k,p), e=cnt.get(v)||{n:0,label:(k==='title'? ((regMatch(p.title)||{}).title||String(p.title||'').trim()) : String(p[k]||'').trim())};
+      e.n++; cnt.set(v,e);
+    });
+    sel.innerHTML='<option value="__all__">All ('+pool.length+')</option>'+[...cnt].sort((x,y)=>x[1].label.localeCompare(y[1].label)).map(([v,e])=>'<option value="'+esc(v)+'">'+(v==='__blank__'?'(blank)':esc(e.label))+' ('+e.n+')</option>').join('');
     sel.value=(cnt.has(cur)||cur==='__all__')? cur : '__all__';
   });
   bulkDelInfo();
@@ -924,6 +963,71 @@ async function bulkDeleteParticipants(){
   alert(denied? 'The admin password was not accepted. Nothing more was removed.' : gone.size+' participant(s) removed'+(failed? ', '+failed+' could not be removed — try again.' : '.'));
 }
 
+// ===== Admin: merge training names =====
+function mergeFill(){
+  const f=document.getElementById('mg_from'), t=document.getElementById('mg_to'); if(!f||!t) return;
+  const curF=f.value, curT=t.value, regTitles=new Set(trainings.map(x=>String(x.title).trim())), cnt=new Map();
+  const add=(ti,k)=>{ ti=String(ti||'').trim(); if(!ti||regTitles.has(ti)) return; const c=cnt.get(ti)||{p:0,a:0}; c[k]++; cnt.set(ti,c); };
+  participants.forEach(p=>add(p.title,'p')); assessments.forEach(a=>add(a.title,'a'));
+  f.innerHTML=cnt.size? [...cnt].sort((x,y)=>x[0].localeCompare(y[0])).map(([ti,c])=>'<option value="'+esc(ti)+'">'+esc(ti)+' ('+c.p+' participants, '+c.a+' assessments)</option>').join('') : '<option value="">(no other names found)</option>';
+  if(cnt.has(curF)) f.value=curF;
+  const list=trainingsSorted();
+  t.innerHTML=list.map(x=>'<option value="'+esc(x.id)+'">'+esc(x.title)+'</option>').join('')||'<option value="">(no training added)</option>';
+  if(list.some(x=>String(x.id)===curT)) t.value=curT;
+  mergeInfo();
+}
+function mergeInfo(){
+  const el=document.getElementById('mgInfo'), f=document.getElementById('mg_from'), t=document.getElementById('mg_to'); if(!el) return;
+  const from=f.value, target=trainings.find(x=>String(x.id)===String(t.value));
+  const np=participants.filter(p=>String(p.title||'').trim()===from).length, na=assessments.filter(a=>String(a.title||'').trim()===from).length;
+  el.textContent = (from&&target)? np+' participant(s) and '+na+' assessment(s) named “'+from+'” will be moved to “'+target.title+'”.' : 'Nothing to merge.';
+  const b=document.getElementById('mgBtn'); if(b) b.disabled=!(from&&target);
+}
+async function adminDeleteMany(ids){
+  const gone=new Set(); let failed=0, denied=false, single=false;
+  for(const part of chunkArr(ids,100)){
+    if(!single){
+      const res=await postJSON({type:'participants',action:'deleteMany',ids:part,key:adminKey},true);
+      if(res&&res.ok){ const now=Date.now(); part.forEach(id=>{ gone.add(String(id)); localDeletes.set('participants:'+id,now); }); continue; }
+      if(res&&res.error==='unauthorized'){ denied=true; adminKey=''; isAdmin=false; try{sessionStorage.removeItem('rcw_admin');}catch(e){} break; }
+      if(res&&res.error==='unknown action') single=true; else { failed+=part.length; continue; }
+    }
+    await runPool(part, async id=>{ const r=await apiDelete('participants',id); if(r&&r.ok!==false) gone.add(String(id)); else failed++; }, 5);
+  }
+  return {gone,failed,denied};
+}
+async function mergeTraining(){
+  if(!isAdmin||!adminKey){ alert('Admin login is needed to merge training names. Enter the admin password in the box that opens.'); adminLogin(); return; }
+  const from=document.getElementById('mg_from').value, target=trainings.find(x=>String(x.id)===String(document.getElementById('mg_to').value));
+  if(!from||!target){ alert('Choose the name to fix and the training to merge it into.'); return; }
+  const key=p=>String(p.pid||'').trim()? 'p:'+String(p.pid).trim().toLowerCase() : 'n:'+String(p.pname||'').trim().toLowerCase();
+  const inTarget=new Map(); participants.forEach(p=>{ if(String(p.title||'').trim()!==from && tkey(p.title)===tkey(target.title)) inTarget.set(key(p),p); });
+  const move=[], dupDelete=[], dupKeep=[];
+  participants.filter(p=>String(p.title||'').trim()===from).forEach(p=>{ if(inTarget.has(key(p))) (hasAssessment(p.id)? dupKeep : dupDelete).push(p); else move.push(p); });
+  const keepIds=new Set(dupKeep.map(p=>String(p.id)));
+  const moveA=assessments.filter(a=>String(a.title||'').trim()===from && !keepIds.has(String(a.participantId)));
+  if(!confirm('Merge “'+from+'” into “'+target.title+'”?\n\n• '+move.length+' participant(s) moved\n• '+moveA.length+' assessment(s) updated\n• '+dupDelete.length+' duplicate(s) removed (already in the target training, not assessed)\n• '+dupKeep.length+' left unchanged (already assessed)\n\nThis cannot be undone.')) return;
+  const btn=document.getElementById('mgBtn'), old=btn.textContent; btn.disabled=true; btn.textContent='Merging…'; syncPaused++;
+  let failed=0, denied=false, removed=0;
+  try{
+    const upd=async(type,list)=>{
+      const arr=()=>type==='participants'? participants : assessments;
+      const setLocal=id=>{ const r=arr().find(x=>String(x.id)===String(id)); if(r) r.title=target.title; };
+      for(const part of chunkArr(list.map(r=>({id:r.id,data:{title:target.title}})),100)){
+        const res=await apiUpdateMany(type,part);
+        if(res&&res.ok) part.forEach(it=>setLocal(it.id));
+        else if(res&&res.unsupported) await runPool(part, async it=>{ const r2=await apiUpdate(type,it.id,{title:target.title}); if(r2&&r2.ok!==false) setLocal(it.id); else failed++; }, 5);
+        else failed+=part.length;
+      }
+    };
+    await upd('participants',move); await upd('assessments',moveA);
+    if(dupDelete.length){ const d=await adminDeleteMany(dupDelete.map(p=>p.id)); removed=d.gone.size; failed+=d.failed; denied=d.denied; participants=participants.filter(p=>!d.gone.has(String(p.id))); }
+  } finally {
+    syncPaused--; btn.textContent=old; saveCache(); fillAssessSel(); fillProfileSel(); renderCurrent(); scheduleSync();
+  }
+  alert(denied? 'The admin password was not accepted. Some changes may not have been made.' : 'Merged into “'+target.title+'”: '+move.length+' participant(s) moved, '+moveA.length+' assessment(s) updated, '+removed+' duplicate(s) removed'+(failed? ', '+failed+' could not be changed — try again.' : '.'));
+}
+
 async function addParticipant(){
   const btn=document.getElementById('addParticipantBtn'); if(btn.disabled) return;
   const v=id=>document.getElementById(id).value.trim();
@@ -950,7 +1054,7 @@ async function addParticipant(){
   saveCache();
 }
 
-function fillAssessSel(){ filterAssessSel(false); bulkDelFill(); }
+function fillAssessSel(){ filterAssessSel(false); bulkDelFill(); mergeFill(); }
 function filterAssessSel(typed){
   const participants=assessScope();
   const sel=document.getElementById('assessPart'); const cur=sel.value;
@@ -993,7 +1097,7 @@ function fmtDay(v){
   return t;
 }
 const aKey=x=>String(x||'').toLowerCase().replace(/[^a-z0-9]/g,'');
-function trainingOf(p){ return trainings.find(t=>tkey(t.title)===tkey(p.title))||null; }
+function trainingOf(p){ return regMatch(p.title); }
 // the training's "dates" text holds one line per batch, e.g. "Batch-I : 31 Aug. to 05 Sept.’26"
 function batchDates(t,batch){
   if(!t||!t.dates) return null;
